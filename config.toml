@@ -1,10 +1,10 @@
 [plugin]
 enabled = true
-config_version = "0.1.0"
+config_version = "0.2.0"
 
 [samples]
-manifest = "samples/samples.json"
-image_dir = "samples/images"
+manifest = "runtime/samples/samples.json"
+image_dir = "runtime/samples/images"
 cache_dir = "runtime/index"
 embedding_batch_size = 8
 prebuild_on_load = false
@@ -15,8 +15,8 @@ model = "ccip-caformer-24-randaug-pruned"
 image_size = 384
 
 [worker]
-python_path = "worker/.venv/Scripts/python.exe"
-script_path = "worker/ccip_worker.py"
+python_path = "core/worker/.venv/Scripts/python.exe"
+script_path = "core/worker/ccip_worker.py"
 model_cache_dir = "runtime/model-cache"
 startup_timeout_seconds = 30.0
 request_timeout_seconds = 240.0

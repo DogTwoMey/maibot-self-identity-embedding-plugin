@@ -1,0 +1,4 @@
+[submodule "core"]
+	path = core
+	url = git@github.com:DogTwoMey/multimodal-persona-identity.git
+	branch = main

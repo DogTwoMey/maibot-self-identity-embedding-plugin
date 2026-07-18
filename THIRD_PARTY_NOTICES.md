@@ -4,11 +4,11 @@
 
 Upstream project: <https://github.com/SengokuCola/self_identity_plugin>
 
-The current plugin is independently maintained by DogTwoMey, but was designed
+The current adapter is independently maintained by MeyLin, but was designed
 with reference to the upstream plugin and may contain adapted integration
 patterns. The upstream MIT notice is retained below for attribution and
 license compliance. This notice does not make SengokuCola an author or
-copyright holder of the current repository's original implementation.
+copyright holder of the current adapter or core implementation.
 
 ```text
 MIT License

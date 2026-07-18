@@ -1,13 +1,13 @@
 {
   "manifest_version": 2,
-  "version": "0.1.0",
-  "name": "Self Identity Embedding（二阶段）",
-  "description": "使用 ACGN 人物检测、CCIP 嵌入、正负样本门控与灰区 VLM 复核提升自我形象识别精度",
+  "version": "0.2.0",
+  "name": "Multimodal Persona Identity Adapter",
+  "description": "将独立的多模态人格学习与身份识别核心转接为 MaiBot Tool 和 Public API",
   "author": {
-    "name": "DogTwoMey",
+    "name": "MeyLin",
     "url": "https://github.com/DogTwoMey"
   },
-  "license": "MIT",
+  "license": "MPL-2.0",
   "plugin_type": "chat",
   "urls": {
     "repository": "https://github.com/DogTwoMey/maibot-self-identity-embedding-plugin",
