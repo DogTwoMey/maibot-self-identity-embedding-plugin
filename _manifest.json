@@ -1,0 +1,57 @@
+{
+  "manifest_version": 2,
+  "version": "0.1.0",
+  "name": "Self Identity Embedding（二阶段）",
+  "description": "使用 ACGN 人物检测、CCIP 嵌入、正负样本门控与灰区 VLM 复核提升自我形象识别精度",
+  "author": {
+    "name": "DogTwoMey",
+    "url": "https://github.com/DogTwoMey"
+  },
+  "license": "MIT",
+  "plugin_type": "chat",
+  "urls": {
+    "repository": "https://github.com/DogTwoMey/maibot-self-identity-embedding-plugin",
+    "homepage": "https://github.com/DogTwoMey/maibot-self-identity-embedding-plugin",
+    "documentation": "https://github.com/DogTwoMey/maibot-self-identity-embedding-plugin#readme",
+    "issues": "https://github.com/DogTwoMey/maibot-self-identity-embedding-plugin/issues"
+  },
+  "host_application": {
+    "min_version": "1.0.0",
+    "max_version": "1.0.0"
+  },
+  "sdk": {
+    "min_version": "2.7.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "numpy",
+      "version_spec": ">=2.2.0,<3.0.0"
+    },
+    {
+      "type": "python_package",
+      "name": "pillow",
+      "version_spec": ">=10.4.0,<13.0.0"
+    }
+  ],
+  "capabilities": [
+    "llm.generate",
+    "message.get_by_id"
+  ],
+  "display": {
+    "icon": {
+      "type": "emoji",
+      "value": "🔎",
+      "background": "#E8F0F7"
+    }
+  },
+  "i18n": {
+    "default_locale": "zh-CN",
+    "locales_path": "_locales",
+    "supported_locales": [
+      "zh-CN"
+    ]
+  },
+  "id": "dogtwomey.self-identity-embedding-plugin"
+}
