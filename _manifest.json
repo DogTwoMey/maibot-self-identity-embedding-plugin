@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "name": "Multimodal Persona Identity Adapter",
   "description": "将独立的多模态人格学习与身份识别核心转接为 MaiBot Tool 和 Public API",
   "author": {
@@ -17,7 +17,7 @@
   },
   "host_application": {
     "min_version": "1.0.0",
-    "max_version": "1.0.0"
+    "max_version": "1.2.99"
   },
   "sdk": {
     "min_version": "2.7.0",

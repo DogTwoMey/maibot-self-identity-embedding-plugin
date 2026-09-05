@@ -11,11 +11,28 @@ maibot-self-identity-embedding-plugin
   |- core/                         # git submodule，固定核心 commit
   |- maibot_identity_adapter/      # MaiBot SDK adapter
   |- plugin.py                     # MaiBot entrypoint
-  |- config.toml                   # 前端配置模板
+  |- config.studio.example.toml    # 工作台桥接配置示例
   `- scripts/bootstrap_worker.ps1  # 转调核心 worker 安装
 ```
 
 开发重心在核心仓库。adapter 不复制 detector、embedding backend、vector store、learning policy 或 decision gate。
+
+## 工作台模式
+
+核心提供本地 Web、素材导入与增量嵌入、审核历史、记忆编辑、向量近邻、逐人物识别和按来源回归。推荐工作台模式让管理页面和聊天使用同一个库。
+
+```powershell
+.\scripts\start_studio.ps1 -Config D:\path\pretrain.toml -Workspace D:\path\studio
+```
+
+打开 <http://127.0.0.1:7999>。在 MaiBot 插件配置中启用插件，将 `studio.mode` 设为 `studio`，`studio.base_url` 设为本机工作台地址，`studio.token_file` 指向该 workspace 的 `access-token.txt`。
+`config.studio.example.toml` 提供最小配置；本地 `config.toml` 由宿主管理且不进入公开仓库。更换已有配置前先留档，不覆盖原有配置项。
+
+工具 `identify_self_with_embedding` 查询已审核视觉参考，`search_persona_memory` 查询已审核文本资料；API v2 保留原入口。工作台模式不调用宿主付费 VLM，灰区以待核验结果返回。
+服务离线时显式返回错误，不改用旧库，也不把失败当作“不是自己”。若需旧内嵌路径，显式选择 `embedded` 并配置旧样本库。
+模型服务不会随每次工具调用创建。训练与识别当前串行访问 worker，大视频训练应安排在维护窗口。
+
+完整接口、模型选择和已知边界见 [core 工作台文档](core/docs/IDENTITY_STUDIO.md) 与 [调研报告](core/docs/IDENTITY_STUDIO_RESEARCH.md)。
 
 ## 安装
 

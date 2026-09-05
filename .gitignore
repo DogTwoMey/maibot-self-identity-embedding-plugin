@@ -8,3 +8,6 @@ runtime/
 dist/
 build/
 *.egg-info/
+
+# 实例身份识别 prompt 仅在本地维护
+/config.toml
