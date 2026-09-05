@@ -34,6 +34,8 @@ maibot-self-identity-embedding-plugin
 
 完整接口、模型选择和已知边界见 [core 工作台文档](core/docs/IDENTITY_STUDIO.md) 与 [调研报告](core/docs/IDENTITY_STUDIO_RESEARCH.md)。
 
+前端「导入素材」支持分模态正负标注和批量审核。也可在本仓库运行 `submit-materials.bat "D:\Materials" --role positive --train`，或通过 `--manifest` 提交含来源信息的正负样本清单。入口直接转调 submodule 的工作台客户端，说明见 [素材投入与审核](core/docs/MATERIAL_INTAKE.md)。
+
 ## 安装
 
 ```powershell
