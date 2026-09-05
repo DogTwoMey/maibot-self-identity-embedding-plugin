@@ -70,3 +70,8 @@ uv run --project core pytest -q
 ```
 
 详见 [adapter 架构](docs/ARCHITECTURE.md) 与 [迁移说明](docs/MIGRATION.md)。核心文档、论文来源、学习流程、测试和成本模型位于 `core/docs/`。
+
+## 工作台启动与资料包 SDK
+
+双击根目录 `start-studio.bat` 启动固定 core submodule 的工作台。只读部署可在插件的 `[studio]` 选择 `mode = "pack"`，填写 `pack_path` 与 `runtime_config`，无需 HTTP 服务。
+参见 [资料包部署](docs/PERSONA_PACK.md)；当前配置不会被示例文件自动覆盖。

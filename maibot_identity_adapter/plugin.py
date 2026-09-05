@@ -32,6 +32,7 @@ from persona_identity.image_io import ImageInputError, read_image_reference  # n
 from persona_identity.vlm import DEFAULT_REVIEW_PROMPT, parse_review_response  # noqa: E402
 
 from .image_input import extract_image_from_message  # noqa: E402
+from .pack_bridge import PackBridge  # noqa: E402
 
 
 def _tool_param(name: str, param_type: ToolParamType, description: str, required: bool) -> ToolParameterInfo:
@@ -42,7 +43,7 @@ class PluginSectionConfig(PluginConfigBase):
     __ui_label__ = "插件设置"
 
     enabled: bool = Field(default=False, description="是否启用多模态人格身份识别 adapter")
-    config_version: str = Field(default="0.3.0", description="配置版本")
+    config_version: str = Field(default="0.4.0", description="配置版本")
 
 
 class SamplesSectionConfig(PluginConfigBase):
@@ -125,10 +126,14 @@ class AdapterSectionConfig(PluginConfigBase):
 class StudioSectionConfig(PluginConfigBase):
     __ui_label__ = "身份资料工作台"
 
-    mode: Literal["embedded", "studio"] = Field(default="embedded", description="使用内嵌核心或本地工作台")
+    mode: Literal["embedded", "studio", "pack"] = Field(
+        default="embedded", description="原始索引、工作台或只读资料包 SDK"
+    )
     base_url: str = Field(default="http://127.0.0.1:7999", description="工作台地址")
     token_file: str = Field(default="runtime/studio/access-token.txt", description="工作台访问令牌文件路径")
     timeout_seconds: float = Field(default=120.0, ge=1, le=600, description="工作台请求超时")
+    pack_path: str = Field(default="runtime/identity.persona.zip", description="单角色资料包路径")
+    runtime_config: str = Field(default="core/config/pretrain.toml", description="资料包 SDK 的本机模型配置")
 
 
 class IdentityEmbeddingPluginConfig(PluginConfigBase):
@@ -173,14 +178,14 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
     async def on_load(self) -> None:
         self._system_lock = Lock()
         self._system: PersonaIdentitySystem | None = None
-        self._bridge: StudioBridge | None = None
+        self._bridge: StudioBridge | PackBridge | None = None
         if not self.config.plugin.enabled:
             self.ctx.logger.info("人格身份 adapter 未启用；配置私有样本后再启用。")
             return
-        if self.config.studio.mode == "studio":
-            self._bridge = self._create_bridge()
+        if self.config.studio.mode in {"studio", "pack"}:
+            self._bridge = await to_thread(self._create_bridge)
             status = await to_thread(self._bridge.request, "status")
-            self.ctx.logger.info("身份工作台已连接：%s", status["identity"]["name"])
+            self.ctx.logger.info("身份资料已加载 (%s)：%s", self.config.studio.mode, status["identity"]["name"])
             return
         self._system = self._create_system()
         if self.config.samples.prebuild_on_load:
@@ -189,6 +194,8 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
 
     async def on_unload(self) -> None:
         async with self._system_lock:
+            if isinstance(self._bridge, PackBridge):
+                await to_thread(self._bridge.close)
             self._bridge = None
             if self._system is not None:
                 await self._system.close()
@@ -199,13 +206,15 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
         del version
         if scope == "self":
             async with self._system_lock:
+                if isinstance(self._bridge, PackBridge):
+                    await to_thread(self._bridge.close)
                 if self._system is not None:
                     await self._system.close()
                     self._system = None
                 if self.config.plugin.enabled:
                     self._bridge = None
-                    if self.config.studio.mode == "studio":
-                        self._bridge = self._create_bridge()
+                    if self.config.studio.mode in {"studio", "pack"}:
+                        self._bridge = await to_thread(self._create_bridge)
                     else:
                         self._system = self._create_system()
                 else:
@@ -268,12 +277,12 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
             return {
                 "success": True,
                 "enabled": True,
-                "mode": "studio",
+                "mode": self.config.studio.mode,
                 "core": await to_thread(self._bridge.request, "status"),
             }
         return {
             "success": True,
-            "adapter_version": "0.3.0",
+            "adapter_version": "0.4.0",
             "enabled": self._system is not None,
             "core": self._system.status() if self._system is not None else None,
         }
@@ -357,7 +366,11 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
         reviewer = _MaiBotEvidenceReviewer(self) if self.config.review.enabled else None
         return create_persona_identity_system(self._core_settings(), reviewer=reviewer)
 
-    def _create_bridge(self) -> StudioBridge:
+    def _create_bridge(self) -> StudioBridge | PackBridge:
+        if self.config.studio.mode == "pack":
+            return PackBridge(
+                self._resolve_path(self.config.studio.pack_path), self._resolve_path(self.config.studio.runtime_config)
+            )
         token = self._resolve_path(self.config.studio.token_file).read_text(encoding="ascii").strip()
         return StudioBridge(self.config.studio.base_url, token, self.config.studio.timeout_seconds)
 
@@ -368,7 +381,7 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
     )
     async def handle_search_persona_memory(self, query: str, **kwargs: Any) -> dict[str, Any]:
         if not self.config.plugin.enabled or self._bridge is None:
-            return _error_result("请启用身份资料工作台连接。")
+            return _error_result("请启用身份资料工作台或资料包 SDK。")
         return await to_thread(self._bridge.search, query)
 
     def _core_settings(self) -> CoreSettings:
