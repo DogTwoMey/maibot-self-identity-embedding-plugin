@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from asyncio import Lock, to_thread
+from json import dumps
 from pathlib import Path
 from typing import Any, Literal
 
@@ -298,6 +299,7 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
             image_bytes, debug = await self._resolve_image(image_reference, message_id, chat_id)
             result = await to_thread(self._bridge.identify, image_bytes)
             result["input_debug"] = debug
+            result["content"] = _bridge_evidence_content(result)
             return result
         if self._system is None:
             return _error_result("人格身份 adapter 未启用。")
@@ -355,6 +357,7 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
             "message.get_by_id",
             message_id=normalized_message_id,
             chat_id=normalized_chat_id,
+            include_binary_data=True,
         )
         image_bytes, debug = await to_thread(extract_image_from_message, _extract_message(raw_lookup), max_bytes)
         if image_bytes is None:
@@ -382,7 +385,13 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
     async def handle_search_persona_memory(self, query: str, **kwargs: Any) -> dict[str, Any]:
         if not self.config.plugin.enabled or self._bridge is None:
             return _error_result("请启用身份资料工作台或资料包 SDK。")
-        return await to_thread(self._bridge.search, query)
+        result = await to_thread(self._bridge.search, query)
+        evidence = [
+            {key: row[key] for key in ("title", "text", "source_uri", "source_group") if key in row}
+            for row in result.get("results", [])
+        ]
+        result["content"] = dumps({"query": query, "evidence": evidence}, ensure_ascii=False)
+        return result
 
     def _core_settings(self) -> CoreSettings:
         return CoreSettings(
@@ -440,6 +449,8 @@ def _extract_message(payload: Any) -> dict[str, Any]:
     current = payload
     visited: set[int] = set()
     while isinstance(current, dict):
+        if isinstance(current.get("raw_message"), list) and "message_id" in current:
+            return current
         direct_message = current.get("message")
         if isinstance(direct_message, dict):
             return direct_message
@@ -452,6 +463,32 @@ def _extract_message(payload: Any) -> dict[str, Any]:
             break
         current = nested
     raise RuntimeError("message.get_by_id 未返回 message 对象。")
+
+
+def _bridge_evidence_content(result: dict[str, Any]) -> str:
+    """将资料包证据写入宿主传给规划器的文本字段。"""
+    keys = (
+        "match_level",
+        "is_self",
+        "reason",
+        "requires_review",
+        "positive_distance",
+        "hard_negative_distance",
+        "contrast_margin",
+        "independent_sources",
+    )
+    evidence = {key: result[key] for key in keys if key in result}
+    evidence["identity"] = result.get("identity", {})
+    evidence["candidates"] = [
+        {key: candidate[key] for key in ("index", *keys) if key in candidate}
+        for candidate in result.get("candidates", [])
+    ]
+    evidence["reply_guidance"] = (
+        "confirmed 支持身份相关；uncertain/unknown 尚不能确定，不等于明确否定。"
+        "not_self 不能用于推断另一个角色的名字。距离不是概率。"
+        "按用户当前话题自然回复，只在身份相关时提及归属。"
+    )
+    return dumps(evidence, ensure_ascii=False)
 
 
 def _best_candidate(payload: dict[str, Any]) -> dict[str, Any]:
