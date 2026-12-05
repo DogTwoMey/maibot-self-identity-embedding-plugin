@@ -25,7 +25,7 @@ maibot-self-identity-embedding-plugin
 .\scripts\start_studio.ps1 -Config D:\path\pretrain.toml -Workspace D:\path\studio
 ```
 
-打开 <http://127.0.0.1:7999>。在 MaiBot 插件配置中启用插件，将 `studio.mode` 设为 `studio`，`studio.base_url` 设为本机工作台地址，`studio.token_file` 指向该 workspace 的 `access-token.txt`。
+打开 <http://127.0.0.1:8799>。在 MaiBot 插件配置中启用插件，将 `studio.mode` 设为 `studio`，`studio.base_url` 设为本机工作台地址，`studio.token_file` 指向该 workspace 的 `access-token.txt`。
 `config.studio.example.toml` 提供最小配置；本地 `config.toml` 由宿主管理且不进入公开仓库。更换已有配置前先留档，不覆盖原有配置项。
 
 工具 `identify_self_with_embedding` 查询已审核视觉参考，`search_persona_memory` 查询已审核文本资料；API v2 保留原入口。工作台模式不调用宿主付费 VLM，灰区以待核验结果返回。

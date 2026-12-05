@@ -66,7 +66,12 @@ def test_plugin_studio_lifecycle_and_disabled_state(tmp_path, service):
     plugin._plugin_config_instance = IdentityEmbeddingPluginConfig.model_validate(
         {
             "plugin": {"enabled": True},
-            "studio": {"mode": "studio", "base_url": service, "token_file": str(token)},
+            "studio": {
+                "mode": "studio",
+                "base_url": service,
+                "token_file": str(token),
+                "enable_memory_search": True,
+            },
         }
     )
 

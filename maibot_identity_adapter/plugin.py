@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from asyncio import Lock, to_thread
+from base64 import b64encode
+from collections import OrderedDict
+from io import BytesIO
 from json import dumps
 from pathlib import Path
+from time import time
 from typing import Any, Literal
 
 from maibot_sdk import API, Field, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ToolParameterInfo, ToolParamType
+from PIL import Image, ImageDraw, ImageOps
 
 from .core_loader import ensure_core_importable
 from .studio_bridge import StudioBridge
@@ -40,11 +45,12 @@ def _tool_param(name: str, param_type: ToolParamType, description: str, required
     return ToolParameterInfo(name=name, param_type=param_type, description=description, required=required)
 
 
+# region Config
 class PluginSectionConfig(PluginConfigBase):
     __ui_label__ = "插件设置"
 
     enabled: bool = Field(default=False, description="是否启用多模态人格身份识别 adapter")
-    config_version: str = Field(default="0.4.0", description="配置版本")
+    config_version: str = Field(default="0.5.0", description="配置版本")
 
 
 class SamplesSectionConfig(PluginConfigBase):
@@ -130,11 +136,15 @@ class StudioSectionConfig(PluginConfigBase):
     mode: Literal["embedded", "studio", "pack"] = Field(
         default="embedded", description="原始索引、工作台或只读资料包 SDK"
     )
-    base_url: str = Field(default="http://127.0.0.1:7999", description="工作台地址")
+    base_url: str = Field(default="http://127.0.0.1:8799", description="工作台地址（避开 MaiBot WebUI 7999）")
     token_file: str = Field(default="runtime/studio/access-token.txt", description="工作台访问令牌文件路径")
     timeout_seconds: float = Field(default=120.0, ge=1, le=600, description="工作台请求超时")
     pack_path: str = Field(default="runtime/identity.persona.zip", description="单角色资料包路径")
     runtime_config: str = Field(default="core/config/pretrain.toml", description="资料包 SDK 的本机模型配置")
+    enable_memory_search: bool = Field(
+        default=False,
+        description="是否开放资料包文本检索工具（启用 canon-memory 原作证据库时建议保持关闭）",
+    )
 
 
 class IdentityEmbeddingPluginConfig(PluginConfigBase):
@@ -147,83 +157,105 @@ class IdentityEmbeddingPluginConfig(PluginConfigBase):
     review: ReviewSectionConfig = Field(default_factory=ReviewSectionConfig)
     adapter: AdapterSectionConfig = Field(default_factory=AdapterSectionConfig)
     studio: StudioSectionConfig = Field(default_factory=StudioSectionConfig)
+# endregion
 
 
+# region Evidence Reviewer & SoM Crops
 class _MaiBotEvidenceReviewer:
     def __init__(self, plugin: SelfIdentityEmbeddingPlugin) -> None:
         self.plugin = plugin
 
     async def review(self, request: ReviewRequest) -> dict[str, Any]:
-        config = self.plugin.config.review
-        result = await self.plugin.ctx.llm.generate(
-            prompt=request.messages,
-            model=config.model,
-            temperature=config.temperature,
-            max_tokens=config.max_tokens,
-            rpc_timeout_ms=config.rpc_timeout_ms,
-        )
-        if not isinstance(result, dict) or result.get("success") is False:
-            error = result.get("error") if isinstance(result, dict) else "VLM 返回格式异常"
-            raise RuntimeError(str(error))
-        response_text = str(result.get("response") or result.get("content") or "").strip()
-        review = parse_review_response(response_text)
-        review["model"] = str(result.get("model") or result.get("model_name") or config.model)
-        return review
+        return await self.plugin._call_vlm_messages(request.messages)
 
 
+def build_som_review_crops(image_bytes: bytes, bbox: Any) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """生成带 [1] Set-of-Mark 框的全景缩略图与目标角色裁切图。"""
+    with Image.open(BytesIO(image_bytes)) as raw:
+        src = ImageOps.exif_transpose(raw).convert("RGB")
+    w, h = src.size
+    if w < 16 or h < 16:
+        return None
+    overview = ImageOps.contain(src, (768, 768))
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        x1, y1, x2, y2 = (int(float(v)) for v in bbox)
+        x1, y1 = max(0, min(w - 1, x1)), max(0, min(h - 1, y1))
+        x2, y2 = max(x1 + 1, min(w, x2)), max(y1 + 1, min(h, y2))
+        sx, sy = overview.width / w, overview.height / h
+        draw = ImageDraw.Draw(overview)
+        bx1, by1, bx2, by2 = int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)
+        draw.rectangle((bx1, by1, bx2, by2), outline=(38, 198, 138), width=3)
+        tag_y = max(0, by1 - 20)
+        draw.rectangle((bx1, tag_y, bx1 + 32, tag_y + 20), fill=(38, 198, 138))
+        draw.text((bx1 + 5, tag_y + 3), "[1]", fill=(16, 20, 22))
+        crop = ImageOps.contain(src.crop((x1, y1, x2, y2)), (640, 640))
+    else:
+        crop = overview
+    return _jpeg_message_part(overview), _jpeg_message_part(crop)
+
+
+def _jpeg_message_part(image: Image.Image) -> dict[str, Any]:
+    buf = BytesIO()
+    image.save(buf, format="JPEG", quality=90, optimize=True)
+    return {"type": "image", "image_format": "jpeg", "image_base64": b64encode(buf.getvalue()).decode("ascii")}
+# endregion
+
+
+# region Plugin Lifecycle & Tools
 class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
     """Thin Tool/API adapter around the multimodal persona identity core."""
 
     config_model = IdentityEmbeddingPluginConfig
 
-    async def on_load(self) -> None:
+    def __init__(self) -> None:
+        super().__init__()
         self._system_lock = Lock()
         self._system: PersonaIdentitySystem | None = None
         self._bridge: StudioBridge | PackBridge | None = None
+        self._observations: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    async def on_load(self) -> None:
         if not self.config.plugin.enabled:
             self.ctx.logger.info("人格身份 adapter 未启用；配置私有样本后再启用。")
             return
-        if self.config.studio.mode in {"studio", "pack"}:
-            self._bridge = await to_thread(self._create_bridge)
-            status = await to_thread(self._bridge.request, "status")
-            self.ctx.logger.info("身份资料已加载 (%s)：%s", self.config.studio.mode, status["identity"]["name"])
-            return
-        self._system = self._create_system()
-        if self.config.samples.prebuild_on_load:
-            await self._system.learn("image")
-        self.ctx.logger.info("人格身份 adapter 已加载：%s", self._system.status())
+        async with self._system_lock:
+            if self.config.studio.mode in {"studio", "pack"}:
+                self._bridge = await to_thread(self._create_bridge)
+                status = await to_thread(self._bridge.request, "status")
+                self.ctx.logger.info("身份资料已加载 (%s)：%s", self.config.studio.mode, status["identity"]["name"])
+                return
+            self._system = self._create_system()
+            if self.config.samples.prebuild_on_load:
+                await self._system.learn("image")
+            self.ctx.logger.info("人格身份 adapter 已加载：%s", self._system.status())
 
     async def on_unload(self) -> None:
         async with self._system_lock:
-            if isinstance(self._bridge, PackBridge):
-                await to_thread(self._bridge.close)
-            self._bridge = None
-            if self._system is not None:
-                await self._system.close()
-                self._system = None
+            await self._close_unlocked()
 
     async def on_config_update(self, scope: str, config_data: dict[str, Any], version: str) -> None:
-        del config_data
-        del version
-        if scope == "self":
-            async with self._system_lock:
-                if isinstance(self._bridge, PackBridge):
-                    await to_thread(self._bridge.close)
-                if self._system is not None:
-                    await self._system.close()
-                    self._system = None
-                if self.config.plugin.enabled:
-                    self._bridge = None
-                    if self.config.studio.mode in {"studio", "pack"}:
-                        self._bridge = await to_thread(self._create_bridge)
-                    else:
-                        self._system = self._create_system()
+        del config_data, version
+        if scope != "self":
+            return
+        async with self._system_lock:
+            await self._close_unlocked()
+            if self.config.plugin.enabled:
+                if self.config.studio.mode in {"studio", "pack"}:
+                    self._bridge = await to_thread(self._create_bridge)
                 else:
-                    self._bridge = None
-            if self._system is None and self._bridge is None:
-                self.ctx.logger.info("人格身份 adapter 已停用。")
-            else:
-                self.ctx.logger.info("人格身份 adapter 配置已重载，核心索引将在下次调用时校验。")
+                    self._system = self._create_system()
+        if self._system is None and self._bridge is None:
+            self.ctx.logger.info("人格身份 adapter 已停用。")
+        else:
+            self.ctx.logger.info("人格身份 adapter 配置已重载。")
+
+    async def _close_unlocked(self) -> None:
+        if isinstance(self._bridge, PackBridge):
+            await to_thread(self._bridge.close)
+        self._bridge = None
+        if self._system is not None:
+            await self._system.close()
+            self._system = None
 
     @property
     def plugin_dir(self) -> Path:
@@ -232,15 +264,14 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
     @Tool(
         "identify_self_with_embedding",
         description=(
-            "调用人格身份核心逐人检索视觉证据，与已审核的正样本和困难负样本比较。"
-            "不确定结果需要继续核验；工作台模式不调用付费视觉复核。"
-            "标题、用户断言和世界观设定只作为候选上下文，不能覆盖视觉反证。"
+            "调用人格身份核心逐人检索视觉证据，与已审核的正样本和困难负样本比较；灰区自动启用视觉锚点复核。"
+            "标题、用户断言和世界观设定不能覆盖视觉反证。"
         ),
         parameters=[
             _tool_param("image_reference", ToolParamType.STRING, "图片路径、file/http URL、data URL 或 Base64", False),
             _tool_param("message_id", ToolParamType.STRING, "包含目标图片的消息 ID", False),
             _tool_param("chat_id", ToolParamType.STRING, "message_id 所属真实聊天流 ID", False),
-            _tool_param("context_hint", ToolParamType.STRING, "搜图候选、标题、正文和来源；只作复核上下文", False),
+            _tool_param("context_hint", ToolParamType.STRING, "搜图候选、标题、正文和来源；不参与视觉打分", False),
         ],
     )
     async def handle_identify_self_with_embedding(
@@ -272,21 +303,52 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
             return _error_result("人格身份 adapter 未启用。")
         return await self._identify(image_reference, message_id, chat_id, context_hint)
 
+    @API("multimodal_observation_get", description="按会话与消息获取结构化视觉身份观测信封", version="1", public=True)
+    async def api_get_observation(self, chat_id: str = "", message_id: str = "") -> dict[str, Any]:
+        key = f"{chat_id.strip()}:{message_id.strip()}"
+        obs = self._observations.get(key)
+        if obs is None:
+            return {"success": False, "found": False}
+        return {"success": True, "found": True, "observation": obs}
+
     @API("self_identity_embedding_status", description="返回 adapter 与核心状态", version="2", public=True)
     async def api_status(self) -> dict[str, Any]:
-        if self._bridge is not None:
+        async with self._system_lock:
+            if self._bridge is not None:
+                return {
+                    "success": True,
+                    "adapter_version": "0.5.0",
+                    "enabled": True,
+                    "mode": self.config.studio.mode,
+                    "core": await to_thread(self._bridge.request, "status"),
+                }
             return {
                 "success": True,
-                "enabled": True,
-                "mode": self.config.studio.mode,
-                "core": await to_thread(self._bridge.request, "status"),
+                "adapter_version": "0.5.0",
+                "enabled": self._system is not None,
+                "core": self._system.status() if self._system is not None else None,
             }
-        return {
-            "success": True,
-            "adapter_version": "0.4.0",
-            "enabled": self._system is not None,
-            "core": self._system.status() if self._system is not None else None,
-        }
+
+    @Tool(
+        "search_persona_memory",
+        description="仅在开启工作台辅助记忆检索时查询资料条目；日常原作剧情与设定无需调用此工具。",
+        parameters=[_tool_param("query", ToolParamType.STRING, "待检索辅助资料关键词", True)],
+    )
+    async def handle_search_persona_memory(self, query: str, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        if not self.config.plugin.enabled or not self.config.studio.enable_memory_search:
+            return _error_result("工作台文本记忆检索未启用；原作剧情与设定请依据会话内置记忆。")
+        async with self._system_lock:
+            bridge = self._bridge
+            if bridge is None:
+                return _error_result("请启用身份资料工作台或资料包 SDK。")
+            result = await to_thread(bridge.search, query)
+        evidence = [
+            {key: row[key] for key in ("title", "text", "source_uri", "source_group") if key in row}
+            for row in result.get("results", [])
+        ]
+        result["content"] = dumps({"query": query, "evidence": evidence}, ensure_ascii=False)
+        return result
 
     async def _identify(
         self,
@@ -295,24 +357,34 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
         chat_id: str,
         context_hint: str,
     ) -> dict[str, Any]:
-        if self._bridge is not None:
-            image_bytes, debug = await self._resolve_image(image_reference, message_id, chat_id)
-            result = await to_thread(self._bridge.identify, image_bytes)
-            result["input_debug"] = debug
-            result["content"] = _bridge_evidence_content(result)
-            return result
-        if self._system is None:
-            return _error_result("人格身份 adapter 未启用。")
         image_bytes, input_debug = await self._resolve_image(image_reference, message_id, chat_id)
         async with self._system_lock:
-            result = await self._system.identify(
-                MediaAsset("image", image_bytes, "image/*", source_id=message_id),
-                RecognitionContext(hint=context_hint, metadata={"chat_id": chat_id}),
-            )
-        payload = dict(result.evidence)
-        best = _best_candidate(payload)
+            if self._bridge is not None:
+                result = await to_thread(self._bridge.identify, image_bytes)
+                mode_tag = self.config.studio.mode
+            elif self._system is not None:
+                sys_res = await self._system.identify(
+                    MediaAsset("image", image_bytes, "image/*", source_id=message_id),
+                    RecognitionContext(hint=context_hint, metadata={"chat_id": chat_id}),
+                )
+                result = dict(sys_res.evidence)
+                mode_tag = "embedded"
+            else:
+                return _error_result("人格身份 adapter 未启用。")
+
+        if mode_tag in {"pack", "studio"}:
+            await self._maybe_review_bridge_gray_zone(image_bytes, result)
+            result["input_debug"] = input_debug
+            result["context_hint_present"] = bool(context_hint.strip())
+            observation = _build_observation_envelope(chat_id, message_id, result)
+            self._store_observation(chat_id, message_id, observation)
+            result["observation"] = observation
+            result["content"] = _bridge_evidence_content(result)
+            return result
+
+        best = _best_candidate(result)
         review = best.get("vlm_review") if isinstance(best.get("vlm_review"), dict) else {}
-        payload.update(
+        result.update(
             {
                 "content": _content_summary(best),
                 "suggested_reply": _suggested_reply(best),
@@ -320,18 +392,104 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
                 "review_called": bool(review),
                 "review_error": str(review.get("error") or ""),
                 "input_debug": input_debug,
-                "core_modality": result.modality,
+                "core_modality": "image",
             }
         )
         if best:
-            payload.update(
+            result.update(
                 {
                     "positive_similarity": _distance_similarity(best.get("positive_distance")),
                     "hard_negative_similarity": _distance_similarity(best.get("hard_negative_distance")),
                     "component_scores": review.get("component_scores", {}),
                 }
             )
-        return payload
+        observation = _build_observation_envelope(chat_id, message_id, result)
+        self._store_observation(chat_id, message_id, observation)
+        result["observation"] = observation
+        return result
+
+    async def _maybe_review_bridge_gray_zone(self, image_bytes: bytes, result: dict[str, Any]) -> None:
+        if not self.config.review.enabled or not result.get("requires_review"):
+            return
+        ctx_obj = getattr(self, "_ctx", None)
+        if ctx_obj is None or getattr(ctx_obj, "llm", None) is None:
+            return
+        candidates = result.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            return
+        policy = result.get("policy") if isinstance(result.get("policy"), dict) else {}
+        threshold = float(policy.get("threshold") or 0.18)
+        pos_dist = result.get("positive_distance")
+        if pos_dist is None or float(pos_dist) > threshold * 1.45:
+            return
+        som_pair = await to_thread(build_som_review_crops, image_bytes, result.get("bbox"))
+        if som_pair is None:
+            return
+        overview_img, crop_img = som_pair
+        identity_name = str((result.get("identity") or {}).get("name") or "目标角色")
+        # NOTE: 阶段 A 视觉锚点复核严禁拼入 context_hint，阻断文本先验劫持。
+        prompt_text = (
+            f"{self.config.review.prompt.strip() or DEFAULT_REVIEW_PROMPT}\n\n"
+            f"目标身份：{identity_name}。全景图中绿框 [1] 标出了待核验人物。"
+            f"嵌入距离：positive_distance={pos_dist}, hard_negative_distance={result.get('hard_negative_distance')}, "
+            f"contrast_margin={result.get('contrast_margin')}。"
+        )
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt_text},
+                    {"type": "text", "text": "带 [1] 标记的全景图："},
+                    overview_img,
+                    {"type": "text", "text": "[1] 目标角色局部裁切："},
+                    crop_img,
+                ],
+            }
+        ]
+        try:
+            review = await self._call_vlm_messages(messages)
+        except Exception as exc:
+            result["vlm_review"] = {"error": str(exc)}
+            return
+        result["vlm_review"] = review
+        result["component_scores"] = review.get("component_scores", {})
+        vlm_level = str(review.get("match_level") or "")
+        margin = result.get("contrast_margin")
+        if vlm_level in {"not_self", "unlikely"}:
+            result["match_level"] = "not_self"
+            result["is_self"] = False
+            result["requires_review"] = False
+            result["reason"] = f"灰区视觉复核排除：{review.get('reason') or vlm_level}"
+        elif vlm_level in {"confirmed", "likely"} and (margin is None or float(margin) >= 0.0):
+            result["match_level"] = "likely"
+            result["requires_review"] = False
+            result["reason"] = f"灰区视觉锚点吻合（{vlm_level}）：{review.get('reason') or ''}".strip("：")
+
+    async def _call_vlm_messages(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        config = self.config.review
+        result = await self.ctx.llm.generate(
+            prompt=messages,
+            model=config.model,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            rpc_timeout_ms=config.rpc_timeout_ms,
+        )
+        if not isinstance(result, dict) or result.get("success") is False:
+            error = result.get("error") if isinstance(result, dict) else "VLM 返回格式异常"
+            raise RuntimeError(str(error))
+        response_text = str(result.get("response") or result.get("content") or "").strip()
+        review = parse_review_response(response_text)
+        review["model"] = str(result.get("model") or result.get("model_name") or config.model)
+        return review
+
+    def _store_observation(self, chat_id: str, message_id: str, observation: dict[str, Any]) -> None:
+        if not chat_id.strip() or not message_id.strip():
+            return
+        key = f"{chat_id.strip()}:{message_id.strip()}"
+        self._observations[key] = observation
+        self._observations.move_to_end(key)
+        while len(self._observations) > 128:
+            self._observations.popitem(last=False)
 
     async def _resolve_image(
         self,
@@ -376,22 +534,6 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
             )
         token = self._resolve_path(self.config.studio.token_file).read_text(encoding="ascii").strip()
         return StudioBridge(self.config.studio.base_url, token, self.config.studio.timeout_seconds)
-
-    @Tool(
-        "search_persona_memory",
-        description="检索经过本地工作台维护的角色资料与记忆，依据来源参与当前话题。",
-        parameters=[_tool_param("query", ToolParamType.STRING, "角色、概念或待核验资料", True)],
-    )
-    async def handle_search_persona_memory(self, query: str, **kwargs: Any) -> dict[str, Any]:
-        if not self.config.plugin.enabled or self._bridge is None:
-            return _error_result("请启用身份资料工作台或资料包 SDK。")
-        result = await to_thread(self._bridge.search, query)
-        evidence = [
-            {key: row[key] for key in ("title", "text", "source_uri", "source_group") if key in row}
-            for row in result.get("results", [])
-        ]
-        result["content"] = dumps({"query": query, "evidence": evidence}, ensure_ascii=False)
-        return result
 
     def _core_settings(self) -> CoreSettings:
         return CoreSettings(
@@ -443,30 +585,61 @@ class SelfIdentityEmbeddingPlugin(MaiBotPlugin):
         if not path.is_absolute():
             path = self.plugin_dir / path
         return path.expanduser().resolve()
+# endregion
 
 
+# region Payload & Observation Helpers
 def _extract_message(payload: Any) -> dict[str, Any]:
     current = payload
-    visited: set[int] = set()
-    while isinstance(current, dict):
+    for _ in range(4):
+        if not isinstance(current, dict):
+            break
         if isinstance(current.get("raw_message"), list) and "message_id" in current:
             return current
         direct_message = current.get("message")
         if isinstance(direct_message, dict):
             return direct_message
-        current_id = id(current)
-        if current_id in visited:
-            break
-        visited.add(current_id)
-        nested = current.get("result") if isinstance(current.get("result"), dict) else current.get("data")
-        if not isinstance(nested, dict):
-            break
-        current = nested
+        current = current.get("result") if isinstance(current.get("result"), dict) else current.get("data")
     raise RuntimeError("message.get_by_id 未返回 message 对象。")
 
 
+def _build_observation_envelope(chat_id: str, message_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    raw_candidates = result.get("candidates") if isinstance(result.get("candidates"), list) else []
+    subjects = [
+        {
+            key: item[key]
+            for key in (
+                "index",
+                "bbox",
+                "detection_kind",
+                "detection_confidence",
+                "match_level",
+                "is_self",
+                "requires_review",
+                "positive_distance",
+                "hard_negative_distance",
+                "contrast_margin",
+            )
+            if isinstance(item, dict) and key in item
+        }
+        for item in raw_candidates
+    ]
+    return {
+        "schema": "turn_observation.v1",
+        "session_id": chat_id.strip(),
+        "message_id": message_id.strip(),
+        "identity": result.get("identity", {}),
+        "match_level": result.get("match_level", "unknown"),
+        "is_self": bool(result.get("is_self")),
+        "requires_review": bool(result.get("requires_review")),
+        "subject_candidates": subjects,
+        "component_scores": result.get("component_scores", {}),
+        "recorded_at": round(time(), 3),
+    }
+
+
 def _bridge_evidence_content(result: dict[str, Any]) -> str:
-    """将资料包证据写入宿主传给规划器的文本字段。"""
+    """将资料包与灰区复核证据整理为传给规划器的结构化摘要。"""
     keys = (
         "match_level",
         "is_self",
@@ -476,16 +649,21 @@ def _bridge_evidence_content(result: dict[str, Any]) -> str:
         "hard_negative_distance",
         "contrast_margin",
         "independent_sources",
+        "bbox",
+        "detection_kind",
+        "component_scores",
     )
+    candidate_keys = ("index", "bbox", "detection_kind", "detection_confidence", *keys)
     evidence = {key: result[key] for key in keys if key in result}
     evidence["identity"] = result.get("identity", {})
     evidence["candidates"] = [
-        {key: candidate[key] for key in ("index", *keys) if key in candidate}
+        {key: candidate[key] for key in candidate_keys if key in candidate}
         for candidate in result.get("candidates", [])
+        if isinstance(candidate, dict)
     ]
     evidence["reply_guidance"] = (
-        "confirmed 支持身份相关；uncertain/unknown 尚不能确定，不等于明确否定。"
-        "not_self 不能用于推断另一个角色的名字。距离不是概率。"
+        "confirmed 支持身份相关；likely 表示视觉锚点高度吻合但需结合语境自然回应；"
+        "uncertain/unknown 尚不能确定，不等于明确否定。not_self 不能用于猜测其他角色姓名。"
         "按用户当前话题自然回复，只在身份相关时提及归属。"
     )
     return dumps(evidence, ensure_ascii=False)
@@ -535,3 +713,4 @@ def _error_result(reason: str) -> dict[str, Any]:
         "is_self": False,
         "suggested_reply": "工具不可用，不能据此完成身份判断。",
     }
+# endregion

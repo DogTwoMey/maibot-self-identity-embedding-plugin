@@ -1,9 +1,10 @@
 [plugin]
 enabled = true
-config_version = "0.3.0"
+config_version = "0.5.0"
 
 [studio]
 mode = "studio"
-base_url = "http://127.0.0.1:7999"
+base_url = "http://127.0.0.1:8799"
 token_file = "runtime/studio/access-token.txt"
 timeout_seconds = 120.0
+enable_memory_search = false

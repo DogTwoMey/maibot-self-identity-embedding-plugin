@@ -1,8 +1,9 @@
 [plugin]
 enabled = true
-config_version = "0.4.0"
+config_version = "0.5.0"
 
 [studio]
 mode = "pack"
 pack_path = "runtime/identity.persona.zip"
 runtime_config = "core/config/pretrain.toml"
+enable_memory_search = false

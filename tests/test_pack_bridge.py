@@ -22,7 +22,7 @@ def test_pack_plugin_lifecycle_without_http(monkeypatch):
     plugin = SelfIdentityEmbeddingPlugin()
     plugin._ctx = SimpleNamespace(logger=logging.getLogger("test"))
     plugin._plugin_config_instance = IdentityEmbeddingPluginConfig.model_validate(
-        {"plugin": {"enabled": True}, "studio": {"mode": "pack"}}
+        {"plugin": {"enabled": True}, "studio": {"mode": "pack", "enable_memory_search": True}}
     )
 
     async def check():

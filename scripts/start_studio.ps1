@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Config,
     [string]$Workspace = "runtime/studio",
-    [int]$Port = 7999
+    [int]$Port = 8799
 )
 $ErrorActionPreference = "Stop"
 $pluginRoot = Split-Path -Parent $PSScriptRoot

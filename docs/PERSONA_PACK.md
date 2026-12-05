@@ -23,7 +23,7 @@ pack_path = "runtime/identity.persona.zip"
 runtime_config = "core/config/pretrain.toml"
 ```
 
-这两个路径按插件根目录解析，也可使用绝对路径。pack 模式不读取工作台 token，不访问 7999，不调用 VLM。
+这两个路径按插件根目录解析，也可使用绝对路径。pack 模式不读取工作台 token，不访问 8799，不调用 VLM。
 `identify_self_with_embedding`、`self_identity_embedding_identify`、`search_persona_memory` 的宿主工具接口保持不变。
 image 返回逐人物证据，text 返回已审核记忆。模型不匹配将明确报错，不自动换模型或转成其他模式。
 `on_unload` 和配置切换释放本实例 SDK worker；开发工作台可以继续独立运行。
